@@ -242,15 +242,21 @@ async def notify_procurement(created_by,record_id,values,notices=None):
 
 
 async def ask_owner_about_project(uid,chat,name,rid):
-    for owner in owners:
-        try:
-            await send(owner,"Шухер: запит на НОВИЙ ПРОЄКТ\nНазва: "+name+
-                       "\nПодав Telegram ID: "+str(uid)+
-                       "\nID запиту: "+rid+
-                       "\nПогодити: /projectapprove "+rid+
-                       "\nВідмовити: /projectreject "+rid)
-        except Exception:
-            log.exception("Unable to notify owner of project request")
+    delivered=False
+    async with queues.hold(('project-request',rid)):
+        for owner in owners:
+            key='project-request:'+rid+':'+str(owner)
+            try:
+                if not await sheet(store.processed,key):
+                    await bot_call('sendMessage',{'chat_id':owner,'text':'Новий проєкт: '+name,
+                        'reply_markup':{'inline_keyboard':[[
+                            {'text':'Погодити','callback_data':'prj:yes:'+rid},
+                            {'text':'Відхилити','callback_data':'prj:no:'+rid}]]}})
+                    await sheet(store.mark_processed,key)
+                delivered=True
+            except Exception:
+                log.exception('Unable to notify owner of project request')
+    return delivered
 
 
 async def commit_purchase_bundle(uid,chat,person,payload):
@@ -538,7 +544,8 @@ install_routes(sys.modules[__name__])
 async def health():
     return {"status":"ok","backend":"google-sheets","model":settings.openai_model,
             "queue":"per-user","parallel_requests":4,"architecture":"model-first-tools",
-            "approved_handoffs":"frozen-text-v1","master_updates":"verified-write-v1"}
+            "approved_handoffs":"frozen-text-v1","master_updates":"verified-write-v1",
+            "project_flow":"owner-direct-worker-one-click-v1"}
 
 
 @app.post("/tasks/sync")
@@ -647,6 +654,35 @@ async def handle_message(update):
 async def handle_callback(update):
     callback=update['callback_query']
     data=str(callback.get('data') or '')
+    if data.startswith('prj:'):
+        person=callback.get('from') or {};uid=int(person.get('id') or 0)
+        message=callback.get('message') or {};chat=message.get('chat') or {}
+        if uid not in owners or chat.get('type')!='private' or chat.get('id')!=uid:
+            await bot_call('answerCallbackQuery',{'callback_query_id':callback['id'],'text':'Погоджувати проєкти може тільки власник.','show_alert':True})
+            return
+        await bot_call('answerCallbackQuery',{'callback_query_id':callback['id']})
+        try:
+            from projects import decide_project
+            _,decision,rid=data.split(':')
+            if decision not in ('yes','no'):raise ValueError('Невідома кнопка.')
+            changed,name=await sheet(decide_project,store,rid,user_label(person),decision=='yes',datetime.now(KYIV).strftime('%d.%m.%Y %H:%M'))
+            text='Проєкт «'+name+'» '+('погоджено.' if decision=='yes' else 'відхилено.')
+            state=await sheet(store.get_dialogue,uid)
+            state.setdefault('turns',[]).append({'user':'Рішення щодо проєкту '+name,
+                'tools':[{'tool':'project_decision','result':{'ok':True,'project':name,'approved':decision=='yes','changed':changed}}],'answer':text})
+            await sheet(store.save_dialogue,uid,state)
+            try:
+                await bot_call('editMessageText',{'chat_id':uid,'message_id':message['message_id'],'text':text,'reply_markup':{'inline_keyboard':[]}})
+            except Exception:
+                # A repeated click can return "message is not modified"; the
+                # persisted decision is already complete, so do not resend it.
+                log.info('Project decision committed; card could not be edited')
+        except ValueError as exc:
+            await send(uid,str(exc))
+        except Exception:
+            log.exception('Project decision failed')
+            await send(uid,'Не вдалося завершити погодження. Натисни ту саму кнопку ще раз.')
+        return
     if data.startswith('inv:'):
         person=callback.get('from') or {};uid=int(person.get('id') or 0)
         chatdata=(callback.get('message') or {}).get('chat') or {}

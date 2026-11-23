@@ -53,7 +53,7 @@ class QuotaFailures(unittest.IsolatedAsyncioTestCase):
 
     async def test_confirmation_keeps_committed_result_when_explanation_fails(self):
         r = self.h.runtime()
-        d = await r.prepare_project_request('Тест новий', 'test')
+        d = await r.prepare_table('Тест новий', ['Назва'])
         with patch.object(self.h.app, 'run_agent', AsyncMock(side_effect=quota_error())):
             await self.h.app.handle_callback({'update_id': 20, 'callback_query': {
                 'id': 'cb', 'from': {'id': 123}, 'message': {'chat': {'id': 123, 'type': 'private'}},

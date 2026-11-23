@@ -17,7 +17,7 @@ from knowledge import search_history, render_owner_rules
 from media import telegram_file_bytes, MAX_PHOTO_BYTES
 from master_updates import apply_updates, row_dict
 from payable_invoices import payable_rows, send_invoice
-from projects import approved_projects, canonical_project, decide_project
+from projects import approved_projects, canonical_project, decide_project, create_owner_project, request_project
 from purchase_bundle import validate_package, validate_persistence, grouped_preview
 from receipt_pdf import photos_to_pdf
 from reports import build_report
@@ -348,17 +348,33 @@ class AgentTools:
 
     async def prepare_project_request(self,name,reason):
         await self.rights()
-        if await self.a.sheet(canonical_project,self.a.store,name):raise ValueError('Проєкт уже затверджений.')
-        rid='NPR-'+secrets.token_hex(8)
-        return await self.draft('Запити на проєкти',{'action':'project_request','record_id':rid,'name':name,'reason':reason},
-                                'Запит на новий проєкт: '+name+'\n'+reason)
+        author=self.a.user_label(self.person)
+        if self.uid in self.a.owners:
+            await self.rights(owner=True)
+            created,name=await self.a.write_as(self.uid,None,create_owner_project,self.a.store,name,author)
+            result={'ok':True,'project':name,'created':created,'approved':True}
+            text=('Створено проєкт «' if created else 'Проєкт уже є: «')+name+'».'
+        else:
+            rid='NPR-'+hashlib.sha256((str(self.uid)+':'+self.event_id+':'+name.casefold()).encode()).hexdigest()[:24]
+            rid,name=await self.a.write_as(self.uid,None,request_project,self.a.store,name,author,reason,rid)
+            if rid:
+                delivered=await self.a.ask_owner_about_project(self.uid,self.chat,name,rid)
+                result={'ok':True,'project':name,'request_id':rid,'owner_notified':delivered}
+                text='Проєкт «'+name+'» надіслано власнику на погодження.' if delivered else 'Запит збережено, але повідомлення власнику не доставлено. Спробуй ще раз.'
+            else:
+                result={'ok':True,'project':name,'approved':True}
+                text='Проєкт уже є: «'+name+'».'
+        await self.a.send(self.chat,text)
+        self.ui_presented=True;self.ui_summary=text
+        return result
 
     async def prepare_project_decision(self,request_id,approve):
         await self.rights(owner=True)
-        h,_,r=await self.a.sheet(self.a.store._lookup,'Запити на проєкти',request_id)
-        row=dict(zip(h,r))
-        return await self.draft('Запити на проєкти',{'action':'project_decision','record_id':request_id,'approve':approve},
-                                ('Погодити' if approve else 'Відхилити')+' проєкт '+str(row.get('Назва проєкту',''))+' ('+request_id+')')
+        changed,name=await self.a.sheet(decide_project,self.a.store,request_id,self.a.user_label(self.person),approve,datetime.now(KYIV).strftime('%d.%m.%Y %H:%M'))
+        text=('Проєкт «'+name+'» '+('погоджено.' if approve else 'відхилено.'))
+        await self.a.send(self.chat,text)
+        self.ui_presented=True;self.ui_summary=text
+        return {'ok':True,'project':name,'approved':approve,'changed':changed}
 
     async def prepare_table(self,name,columns):
         await self.rights(owner=True)
@@ -494,9 +510,14 @@ class AgentTools:
             result={'ok':True,'updated':n,'ids':[c['id'] for c in p['changes']],
                     'payment_status':p['changes'][0]['values']['Статус оплати'],'bank_payment':False}
         elif action=='project_request':
-            created=await self.a.write_as(self.uid,None,self.a.store.append_project_request,p['record_id'],p['name'],author,p['reason'])
-            if created:await self.a.ask_owner_about_project(self.uid,self.chat,p['name'],p['record_id'])
-            result={'ok':True,'request_id':p['record_id'],'created':created}
+            # Old cards issued before the simplified project flow still work.
+            if self.uid in self.a.owners:
+                created,name=await self.a.write_as(self.uid,None,create_owner_project,self.a.store,p['name'],author)
+                result={'ok':True,'project':name,'approved':True,'created':created}
+            else:
+                rid,name=await self.a.write_as(self.uid,None,request_project,self.a.store,p['name'],author,p['reason'],p['record_id'])
+                if rid:await self.a.ask_owner_about_project(self.uid,self.chat,name,rid)
+                result={'ok':True,'request_id':rid,'project':name,'approved':not bool(rid)}
         elif action=='project_decision':
             await self.rights(owner=True)
             changed,name=await self.a.sheet(decide_project,self.a.store,p['record_id'],author,p['approve'],datetime.now(KYIV).strftime('%d.%m.%Y %H:%M'))

@@ -99,3 +99,7 @@ See local codex-workflow README for operator setup and schedule details.
 Deployment work for this integration uses feature/codex-workflow-bridge; do not
 assume other repository branches have the same code. Operational test records,
 account identifiers, real email context and delivery receipts stay outside this doc.
+
+## Project creation
+
+An explicit owner request creates the catalogue entry immediately and returns one short message. Worker requests send one persistent approve/reject card to owners without a worker confirmation draft. Authenticated owner callbacks apply the decision directly, edit the card, and do not call the model. Text decisions use the same owner-only tool without another confirmation. Normalized catalogue names and delivery receipts prevent repeated requests from creating duplicate projects or owner cards; failed deliveries can be retried. Existing request cards remain compatible. Procurement and task previews keep their exact-text approval flow.

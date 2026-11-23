@@ -4,6 +4,45 @@ Projects are approved only when present in the current 'Проєкти' tab.
 New requests do not grant project validity until the owner approves them.
 """
 import re
+import hashlib
+
+
+def create_owner_project(store, name, owner):
+    """One serialized operation; an explicit owner request is approval."""
+    name=' '.join(str(name or '').split())
+    if not name or len(name)>90:
+        raise ValueError('Назва проєкту має містити 1–90 символів.')
+    existing=canonical_project(store,name)
+    created=False
+    if not existing:
+        rid='PR-'+hashlib.sha256(_norm(name).encode()).hexdigest()[:24]
+        created=store.append_record('Проєкти',{'Назва проєкту':name,'Статус':'Діючий'},rid,owner)
+    name=existing or name
+    # An owner can create a project that a worker has already requested.
+    headers,rows=store.read_table('Запити на проєкти')
+    for row in rows:
+        fields=dict(zip(headers,row))
+        if _norm(fields.get('Назва проєкту'))==_norm(name) and fields.get('Статус')=='Очікує погодження':
+            store.update_field('Запити на проєкти',fields['ID'],'Погодив',owner)
+            from store import now
+            store.update_field('Запити на проєкти',fields['ID'],'Дата рішення',now())
+            store.update_field('Запити на проєкти',fields['ID'],'Статус','Погоджено')
+    return created,name
+
+
+def request_project(store, name, author, reason, record_id):
+    name=' '.join(str(name or '').split())
+    if not name or len(name)>90:
+        raise ValueError('Назва проєкту має містити 1–90 символів.')
+    existing=canonical_project(store,name)
+    if existing:return None,existing
+    headers,rows=store.read_table('Запити на проєкти')
+    for row in rows:
+        fields=dict(zip(headers,row))
+        if _norm(fields.get('Назва проєкту'))==_norm(name) and fields.get('Статус')=='Очікує погодження':
+            return fields['ID'],fields['Назва проєкту']
+    store.append_project_request(record_id,name,author,reason)
+    return record_id,name
 
 
 def _norm(value):
@@ -105,17 +144,15 @@ def approve_new_project(store,record_id,owner):
     if status!="Очікує погодження":
         raise ValueError("Цей запит не очікує погодження.")
     found=canonical_project(store,name)
-    if found:
-        raise ValueError("Проєкт «"+found+"» уже існує. Перевір довідник.")
     # Deterministic ID prevents duplicate projects if Telegram retries.
     project_id="PR-"+record_id
-    created=store.append_record("Проєкти",{
+    created=False if found else store.append_record("Проєкти",{
         "Назва проєкту":name,"Статус":"Діючий",
         "Примітка":"Погоджено власником за запитом "+record_id,
     },project_id,owner)
     try:
-        store.update_field("Запити на проєкти",record_id,"Статус","Погоджено")
         store.update_field("Запити на проєкти",record_id,"Погодив",owner)
+        store.update_field("Запити на проєкти",record_id,"Статус","Погоджено")
     except Exception:
         raise ValueError("Проєкт додано, але статус запиту не оновлено. "
                          "Перевір «Проєкти» перед повторною дією.")

@@ -43,11 +43,11 @@ class Tools(unittest.IsolatedAsyncioTestCase):
     async def test_duplicate_ids_cannot_double_count_update(self):
         with self.assertRaises(ValueError):prepare_invoice_update(self.h.store,['I0','I0'],'На оплаті','')
     async def test_draft_replacement_requires_explicit_cancellation(self):
-        first=await self.r.prepare_project_request('Нове місце','Тест')
-        with self.assertRaises(ValueError):await self.r.prepare_project_request('Інше місце','Тест')
+        first=await self.r.prepare_table('Нове місце',['Назва'])
+        with self.assertRaises(ValueError):await self.r.prepare_table('Інше місце',['Назва'])
         self.assertEqual(self.h.store.get_pending(123)['payload']['token'],first['draft_id'])
         await self.r.cancel_draft()
-        second=await self.r.prepare_project_request('Інше місце','Тест')
+        second=await self.r.prepare_table('Інше місце',['Назва'])
         with self.assertRaises(ValueError):await self.r.confirm(first['draft_id'],True)
         self.assertNotEqual(first['draft_id'],second['draft_id'])
     async def test_no_silent_truncated_confirmation(self):
