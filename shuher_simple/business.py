@@ -81,7 +81,12 @@ def allowed_status(table, field, proposed):
 
 
 def procurement_from_request(values, request_id):
+    # Keep exact specifications/conditions even in older purchasing tables that
+    # lack dedicated columns. Never replace the user's comment with metadata.
+    details=[f'{k}: {v}' for k,v in values.items() if str(v).strip() and k not in
+             ('Проєкт','Найменування','Кількість','Од. вим.','Статус')]
     return {
+        **values,
         "ID заявки": request_id,
         "Проєкт": values.get("Проєкт", ""),
         "Найменування": values.get("Найменування", ""),
@@ -89,7 +94,7 @@ def procurement_from_request(values, request_id):
         "Од. вим.": values.get("Од. вим.", ""),
         "Статус оплати": "Не оплачено",
         "Статус замовлення": "До замовлення",
-        "Коментар": "Створено автоматично із заявки " + request_id,
+        "Коментар": "\n".join(details),
     }
 
 

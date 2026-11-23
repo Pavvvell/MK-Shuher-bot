@@ -21,7 +21,8 @@ from projects import approved_projects, canonical_project, decide_project
 from purchase_bundle import validate_package, validate_persistence, grouped_preview
 from receipt_pdf import photos_to_pdf
 from reports import build_report
-from task_notifications import authorized_recipient
+from task_notifications import authorized_recipient, task_marker, task_fields, task_notice
+from approved_messages import record_notice, freeze_notices, purchasers, send_exact
 
 KYIV=ZoneInfo('Europe/Kyiv')
 
@@ -240,15 +241,18 @@ class AgentTools:
         existing=await self.a.sheet(self.a.store.get_pending,self.uid)
         if existing and not existing['payload'].get('completed'):
             raise ValueError('Уже є чернетка. Для виправлення або заміни спершу cancel_draft; звичайне читання її не скасовує.')
-        if len(preview)>3500:
+        if len(preview.encode('utf-16-le'))//2>3500:
             raise ValueError('Попередній перегляд завеликий. Розділи операції, щоб усі зміни були видимі перед підтвердженням.')
         payload={**payload,'kind':'agent','token':secrets.token_hex(8),'preview':preview,
                  'prepared_event':self.event_id,'completed':False}
         if len(json.dumps(payload,ensure_ascii=False))>42000:raise ValueError('Чернетка завелика. Розділи операції.')
         await self.a.sheet(self.a.store.save_pending,self.uid,table,payload)
-        await self.a.bot_call('sendMessage',{'chat_id':self.chat,'text':preview[:3700]+'\n\nПідтвердь кнопкою. Чернетка діє 30 хв.',
+        await self.a.bot_call('sendMessage',{'chat_id':self.chat,'text':preview if payload.get('notices') else preview+'\n\nПідтвердь кнопкою. Чернетка діє 30 хв.',
             'reply_markup':{'inline_keyboard':[[{'text':'Підтвердити','callback_data':'act:yes:'+payload['token']},
                                                 {'text':'Скасувати','callback_data':'act:no:'+payload['token']}]]}})
+        if payload.get('notices'):
+            self.ui_presented=True
+            self.ui_summary='Показано точний текст повідомлення виконавцю з кнопкою підтвердження.'
         return {'ok':True,'draft_id':payload['token'],'preview':preview,'committed':False,'confirmation':'Telegram button'}
 
     def attachments(self,photo_ids,document_ids):
@@ -258,7 +262,7 @@ class AgentTools:
             raise ValueError('Вкладення не належить поточному набору користувача.')
         return {'photos':photos,'documents':docs}
 
-    async def prepare_record(self,table,fields,photo_ids,document_ids):
+    async def prepare_record(self,table,fields,photo_ids,document_ids,recipient_ids=None):
         await self.rights(table,write=True)
         if table=='Рахунки':
             raise ValueError('Для подання нового рахунку використовуй offer_invoice_projects. Невідомі поля залиш порожніми; працівник лише вибирає проєкт.')
@@ -291,15 +295,43 @@ class AgentTools:
             values.setdefault('Статус','Нове')
         rid='SH-'+datetime.now(KYIV).strftime('%Y%m%d%H%M')+'-'+secrets.token_hex(3).upper()
         preview=f'Додати в «{table}», ID {rid}:\n'+'\n'.join(f'{k}: {v}' for k,v in values.items() if k!='Telegram файли')
-        return await self.draft(table,{'action':'append','record_id':rid,'values':values,'attachments':files},preview)
+        notices=[]
+        if table in ('Заявки','Доручення'):
+            if table=='Заявки':
+                eligible=await self.a.sheet(purchasers,self.a.store,self.a.owners,self.uid)
+                chosen=list(dict.fromkeys(recipient_ids or []))
+                if not chosen and len(eligible)==1:chosen=list(eligible)
+                if not chosen or not set(chosen)<=set(eligible):
+                    raise ValueError('Вкажи конкретного закупівельника через list_people. Потрібен чинний доступ до закупівлі.')
+                targets=[(uid,eligible[uid]) for uid in chosen]
+            else:
+                targets=[authorized_recipient(values.get('Виконавець'),users,grants)]
+            labels=[row[2] or row[1] or str(uid) for uid,row in targets]
+            preview=record_notice(table,values,labels)
+            for uid,_ in targets:
+                key=task_marker(rid,{'ID':rid,**values},uid) if table=='Доручення' else f'procurement:{rid}:{uid}'
+                notices.append({'key':key,'recipient':uid,'text':preview,'table':table,'record_id':rid})
+        return await self.draft(table,{'action':'append','record_id':rid,'values':values,'attachments':files,'notices':notices},preview)
 
     async def prepare_status(self,table,record_id,field,value):
         await self.rights(table,write=True,read=True)
         if record_id not in self.known_ids(table):raise ValueError('Спершу прочитай конкретний запис через read_records.')
         field,value,old=await self.a.sheet(self.a.store.prepare_status,table,record_id,field,value)
         if old==value:return {'ok':True,'already_set':True}
-        return await self.draft(table,{'action':'status','record_id':record_id,'field':field,'value':value,'expected_old':old},
-                                f'{table}: {record_id}\n{field}: {old or "порожньо"} → {value}')
+        preview=f'{table}: {record_id}\n{field}: {old or "порожньо"} → {value}'
+        notices=[]
+        if table=='Доручення':
+            headers,_,row=await self.a.sheet(self.a.store._lookup,table,record_id)
+            fields=task_fields(headers,row);fields[field]=value
+            target=authorized_recipient(fields.get('Виконавець'),await self.a.sheet(self.a.store.users),
+                                        await self.a.sheet(self.a.store.data,'_Shuher_Access'))
+            if target is None:raise ValueError('Виконавець недоступний; перевір його доступ.')
+            preview=record_notice(table,{k:v for k,v in fields.items() if k not in ('ID','Дата','Автор')},
+                                  [target[1][2] or target[1][1]]).replace('Нове доручення','Оновлено доручення',1)
+            notices=[{'key':task_marker(record_id,fields,target[0]),'recipient':target[0],
+                      'text':preview,'table':table,'record_id':record_id}]
+        return await self.draft(table,{'action':'status','record_id':record_id,'field':field,'value':value,
+                                      'expected_old':old,'notices':notices},preview)
 
     async def prepare_invoice_payment(self,ids,status,note):
         await self.rights('Рахунки',write=True,read=True,owner=True)
@@ -307,7 +339,7 @@ class AgentTools:
             raise ValueError('Потрібні конкретні ID раніше прочитаних або надісланих рахунків.')
         changes=await self.a.sheet(prepare_invoice_update,self.a.store,ids,status,note)
         preview='Рахунки → '+status+'\n'+'\n'.join(c['id']+' · '+c['label'] for c in changes)+'\n'+note+'\nБанківський платіж не виконується.'
-        if len(preview)>3500:raise ValueError('Завеликий перелік для підтвердження. Розділи його на частини.')
+        if len(preview.encode('utf-16-le'))//2>3500:raise ValueError('Завеликий перелік для підтвердження. Розділи його на частини.')
         return await self.draft('Рахунки',{'action':'invoice_payment','changes':changes},preview)
 
     async def cancel_draft(self):
@@ -421,9 +453,21 @@ class AgentTools:
         if not pending or pending['payload'].get('kind')!='agent' or not secrets.compare_digest(pending['payload'].get('token',''),token):
             raise ValueError('Кнопка застаріла або чернетку замінено. Попроси підготувати операцію знову.')
         p=pending['payload'];table=pending['table']
-        if p.get('completed'):return p['result']
+        if p.get('completed'):
+            if accept and table=='Заявки' and p.get('notices'):
+                p['result']['notification']=await self.a.notify_procurement(self.uid,p['record_id'],p['values'],p['notices'])
+            return p['result']
         if not accept:return await self.cancel_draft()
         action=p['action'];author=self.a.user_label(self.person)
+        if table in ('Заявки','Доручення') and action in ('append','status'):
+            if not p.get('notices'):
+                raise ValueError('Ця стара чернетка не містить погодженого повідомлення виконавцю. Створи її заново.')
+            await self.rights(table,write=True)
+            if table=='Заявки':
+                eligible=await self.a.sheet(purchasers,self.a.store,self.a.owners,self.uid)
+                if any(n['recipient'] not in eligible for n in p['notices']):
+                    raise ValueError('Доступ погодженого закупівельника змінився. Потрібна нова чернетка.')
+            await self.a.sheet(freeze_notices,self.a.store,p['notices'])
         if action=='append':
             await self.rights(table,write=True)
             if table=='Доручення':
@@ -435,7 +479,7 @@ class AgentTools:
             if table=='Доручення':
                 await self.a.sync_task_notifications()
                 result['notification']=await self.a.sheet(self.a.task_delivery_status,p['record_id'])
-            if table=='Заявки' and created:await self.a.notify_procurement(self.uid,p['record_id'],p['values'])
+            if table=='Заявки':result['notification']=await self.a.notify_procurement(self.uid,p['record_id'],p['values'],p['notices'])
             if table=='Рахунки' and created:
                 result['owner_notifications']=await self.a.notify_owner_invoice(self.uid,p['record_id'],p['values'],p['attachments'])
                 await self.clear_attachments()

@@ -3,6 +3,20 @@
 The existing webhook remains the only Telegram receiver. No polling or webhook
 registration is introduced. Ordinary bot features still use the model-first tool loop.
 
+Confirmed purchasing requests and task handoffs now freeze the complete recipient
+message in the draft. The Telegram approval card body is exactly the text delivered
+after confirmation: no regenerated summary, suffix, Markdown stripping or truncation.
+Recipient IDs are fixed at preview time and their current access is checked again
+before delivery. The hidden Approved Messages tab retains frozen text for task
+notification retries after the original pending draft has been replaced.
+Task status-change previews also show the exact resulting notification. Legacy
+pending drafts without a frozen message must be recreated before confirmation.
+Purchasing specifications and conditions are copied to the linked purchasing row,
+including a comment fallback for older tables without dedicated detail columns.
+Telegram acceptance followed by a failed receipt write remains an ambiguous-delivery
+case in the existing task/request notification transport; do not assume exactly-once
+delivery across that failure. Ordinary repeated successful confirmations deduplicate.
+
 ## Data flow
 
 Owner messages are durably staged in the bot spreadsheet before handling. The sync

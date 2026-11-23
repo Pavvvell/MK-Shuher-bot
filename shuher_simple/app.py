@@ -16,6 +16,7 @@ from store import SheetsStore, request_reads
 from agent import run_agent
 from api_errors import quota_notice
 from agent_tools import AgentTools
+from approved_messages import read_notices, purchasers, send_exact
 from invoice_intake import InvoiceIntake
 from workflow_bridge import WorkflowBridge, install_routes
 from payable_invoices import invoice_caption
@@ -147,6 +148,7 @@ async def _sync_task_notifications():
     users = await sheet(store.users)
     grants = await sheet(store.data, "_Shuher_Access")
     processed = await sheet(store.task_notification_markers)
+    approved = await sheet(read_notices, store)
     count = 0
     for row in rows:
         fields = task_fields(headers, row)
@@ -162,7 +164,11 @@ async def _sync_task_notifications():
             continue
         previous = any(m.startswith("tasknotify:" + record_id + ":") for m in processed)
         try:
-            await send(recipient_id, task_notice(fields, update=previous))
+            frozen=approved.get(marker)
+            if frozen:
+                await send_exact(sys.modules[__name__],recipient_id,frozen['text'])
+            else:
+                await send(recipient_id, task_notice(fields, update=previous))
         except Exception:
             log.exception("Task notification failed for %s", record_id)
             continue
@@ -210,33 +216,29 @@ def undelivered_task_count():
     return count
 
 
-async def notify_procurement(created_by,record_id,values):
-    """Share confirmed requests with authorized purchasers and flag searches."""
-    project=values.get("Проєкт","")
-    name=values.get("Найменування","")
-    qty=values.get("Кількість","")
-    unit=values.get("Од. вим.","")
-    needs=str(values.get("Потрібен пошук","")).strip().casefold() in (
-        "так","yes","true","потрібно","пошук")
-    msg=("Нова заявка у закупівлю\n"+
-         "Проєкт: "+project+"\nПозиція: "+name+
-         "\nКількість: "+qty+" "+unit+
-         "\nID: "+record_id)
-    purchasers=await sheet(store.authorized_users_for_table,"Закупка")
-    for telegram_id in purchasers:
-        if telegram_id==created_by or telegram_id in owners:
-            continue
-        try:
-            await send(telegram_id,msg+"\nЗаявка вже записана в «Закупка».")
-        except Exception:
-            log.exception("Cannot alert purchasing user %s",telegram_id)
-    if needs:
-        for owner in owners:
+async def notify_procurement(created_by,record_id,values,notices=None):
+    """Send only the immutable message and recipients approved in the draft."""
+    if not notices:raise ValueError('Немає погодженого тексту для закупівельника.')
+    accepted=[];failed=[]
+    async with queues.hold(('procurement-notice',record_id)):
+        frozen=await sheet(read_notices,store)
+        eligible=await sheet(purchasers,store,owners,created_by)
+        for notice in notices:
+            uid=notice['recipient'];key=notice['key']
+            if notice['record_id']!=record_id or frozen.get(key)!=notice:
+                raise ValueError('Погоджене повідомлення не збігається зі збереженим.')
+            if await sheet(store.processed,key):
+                accepted.append(uid);continue
+            if uid not in eligible:
+                failed.append(uid);continue
             try:
-                await send(owner,"Шухер: ПОТРІБЕН ПОШУК нової позиції або постачальника!\n"+
-                           msg+"\nТи можеш допомогти з пошуком у терміновому випадку.")
+                await send_exact(sys.modules[__name__],uid,notice['text'])
+                await sheet(store.mark_processed,key)
+                accepted.append(uid)
             except Exception:
-                log.exception("Cannot alert owner about research request")
+                log.exception('Cannot deliver approved procurement notice')
+                failed.append(uid)
+    return {'telegram_accepted':accepted,'failed':failed,'exact_approved_text':True}
 
 
 async def ask_owner_about_project(uid,chat,name,rid):
@@ -535,7 +537,8 @@ install_routes(sys.modules[__name__])
 @app.get("/health")
 async def health():
     return {"status":"ok","backend":"google-sheets","model":settings.openai_model,
-            "queue":"per-user","parallel_requests":4,"architecture":"model-first-tools"}
+            "queue":"per-user","parallel_requests":4,"architecture":"model-first-tools",
+            "approved_handoffs":"frozen-text-v1","master_updates":"verified-write-v1"}
 
 
 @app.post("/tasks/sync")
