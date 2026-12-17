@@ -74,6 +74,7 @@ class AgentTools:
                 rules='Правила з таблиці тимчасово недоступні; не вигадуй їх.'
         return {'owner_rules':rules,'time_kyiv':datetime.now(KYIV).isoformat(),'user_id':self.uid,
                 'is_owner':self.uid in self.a.owners,'access':access,
+                'production_enabled':bool(getattr(self.a,'production',None)),
                 'incoming_file_ids':self.incoming_ids,
                 'workflow_enabled':bool(self.a.workflow_bridge and self.uid==self.a.workflow_bridge.owner),
                 'reply_message_id':self.reply_message_id,
@@ -110,6 +111,70 @@ class AgentTools:
         bridge=self.a.workflow_bridge
         if bridge is None or self.uid!=bridge.owner:raise ValueError('Робочий inbox ще не підключено.')
         return await bridge.context(query,self.reply_message_id)
+
+    async def production_service(self, owner=False):
+        if self.chat != self.uid:
+            raise ValueError('Виробничі завдання доступні в особистому чаті.')
+        if owner and self.uid not in self.a.owners:
+            raise ValueError('Призначати виробничі завдання може тільки власник.')
+        service=getattr(self.a,'production',None)
+        if service is None:
+            raise ValueError('Виробниче планування ще не підключено до цього розгортання.')
+        if self.uid not in self.a.owners and not await self.a.sheet(self.a.production_permission,self.uid):
+            raise ValueError('Немає доступу до виробничих завдань.')
+        return service
+
+    async def production_catalog(self):
+        service=await self.production_service()
+        people=await self.a.sheet(service.people)
+        if self.uid not in self.a.owners:
+            people=[p for p in people if p['id']==self.uid]
+        return {'projects':['ДОК','Кузня','Сурікова'],'people':people,
+                'catalogue':await self.a.sheet(service.catalogue)}
+
+    async def prepare_production_order(self,project,placed_date,due_date,items):
+        service=await self.production_service(owner=True)
+        order=await self.a.sheet(service.prepare,self.uid,self.event_id,project,placed_date,due_date,items)
+        people={p['id']:p['name'] for line in order['items'] for p in line['operators']}
+        preview='\n\n'.join(people[n['recipient']]+':\n'+n['text'] for n in order['notices'])
+        return await self.draft('Виробничі завдання',{'action':'production','order':order,
+            'notices':order['notices']},preview)
+
+    async def deliver_production(self,order):
+        service=await self.production_service(owner=True)
+        live=await self.a.sheet(service.people)
+        live_ids={p['id'] for p in live}
+        accepted=[];failed=[]
+        for item in order['notices']:
+            uid=item['recipient'];key='production:'+order['id']+':'+str(uid)
+            if await self.a.sheet(self.a.store.processed,key):
+                accepted.append(uid);continue
+            if uid not in live_ids:
+                failed.append(uid);continue
+            try:
+                await self.a.send(uid,item['text'])
+                await self.a.sheet(self.a.store.mark_processed,key)
+                accepted.append(uid)
+            except Exception:
+                failed.append(uid)
+        return {'ok':not failed,'committed':True,'order_id':order['id'],
+                'telegram_accepted':accepted,'failed':failed}
+
+    async def production_tasks(self,day):
+        service=await self.production_service()
+        view=await self.a.sheet(service.refresh_view)
+        result=await self.a.sheet(service.status,self.uid,self.uid in self.a.owners,day)
+        if self.uid in self.a.owners:
+            for issue in view['issues']:
+                if issue not in result['issues']:result['issues'].append(issue)
+        return result
+
+    async def production_retry_delivery(self,order_id):
+        service=await self.production_service(owner=True)
+        orders=await self.a.sheet(service.orders)
+        order=next((o for o in orders if o['id']==order_id),None)
+        if order is None:raise ValueError('Партію не знайдено.')
+        return await self.deliver_production(order)
 
     async def workflow_read_master(self,table,offset,limit):
         await self.rights(owner=True)
@@ -470,6 +535,8 @@ class AgentTools:
             raise ValueError('Кнопка застаріла або чернетку замінено. Попроси підготувати операцію знову.')
         p=pending['payload'];table=pending['table']
         if p.get('completed'):
+            if accept and p.get('action')=='production':
+                return await self.deliver_production(p['order'])
             if accept and table=='Заявки' and p.get('notices'):
                 p['result']['notification']=await self.a.notify_procurement(self.uid,p['record_id'],p['values'],p['notices'])
             return p['result']
@@ -484,7 +551,12 @@ class AgentTools:
                 if any(n['recipient'] not in eligible for n in p['notices']):
                     raise ValueError('Доступ погодженого закупівельника змінився. Потрібна нова чернетка.')
             await self.a.sheet(freeze_notices,self.a.store,p['notices'])
-        if action=='append':
+        if action=='production':
+            service=await self.production_service(owner=True)
+            order,created=await self.a.sheet(service.commit,p['order'])
+            result=await self.deliver_production(order)
+            result['created']=created
+        elif action=='append':
             await self.rights(table,write=True)
             if table=='Доручення':
                 await self.rights(owner=True)

@@ -27,6 +27,7 @@ from access_ui import (button as access_button, keyboard as access_keyboard,
 from media import MAX_PHOTO_BYTES, transcribe_telegram_voice
 from task_notifications import plain_telegram_text, task_fields, authorized_recipient, task_marker, task_notice
 from concurrency import KeyedQueues, SheetsWorker, user_queue_key
+from production import Production
 logging.basicConfig(level=logging.INFO)
 logging.getLogger("httpx").setLevel(logging.WARNING)
 logging.getLogger("httpcore").setLevel(logging.WARNING)
@@ -51,6 +52,8 @@ class Settings(BaseSettings):
     codex_bridge_secret:str=""
     codex_test_delivery:bool=False
     codex_live_delivery:bool=False
+    production_spreadsheet_id:str=""
+    production_reports_spreadsheet_id:str=""
 
 
 settings=Settings()
@@ -67,6 +70,7 @@ queues=KeyedQueues()
 sheet_worker=SheetsWorker()
 pdf_worker=SheetsWorker("shuher-pdf")
 workflow_bridge=None
+production=None
 
 async def sheet(method,*args):
     return await sheet_worker.run(method,*args)
@@ -135,6 +139,16 @@ def user_label(user):
 
 def permission(uid):
     return store.permissions(uid,owners)
+
+
+def production_permission(uid):
+    if production is None:
+        return False
+    grants=[r for r in store.data('_Shuher_Access')[1:] if r and str(r[0])==str(uid)]
+    # An explicit revoke-all in the existing access panel remains effective.
+    if grants and not any(len(r)>2 and r[2] in ('read','write','write_only') for r in grants):
+        return False
+    return production.allowed(uid)
 
 
 async def sync_task_notifications():
@@ -506,6 +520,13 @@ async def lifespan(app:FastAPI):
     if settings.codex_bridge_enabled:
         workflow_bridge=WorkflowBridge(sys.modules[__name__], SheetsStore(
             settings.codex_master_spreadsheet_id, settings.google_service_account_json_b64))
+    global production
+    production=None
+    if settings.production_spreadsheet_id:
+        if not settings.production_reports_spreadsheet_id:
+            raise ValueError('PRODUCTION_REPORTS_SPREADSHEET_ID is required for production planning.')
+        production=Production(SheetsStore(settings.production_spreadsheet_id, settings.google_service_account_json_b64),
+                              SheetsStore(settings.production_reports_spreadsheet_id, settings.google_service_account_json_b64))
     # Old bot installations might still have a persistent Mini App button.
     # Set both the global menu and owners' per-chat overrides to commands.
     # Failures must never stop an otherwise healthy Cloud Run container.
@@ -545,7 +566,8 @@ async def health():
     return {"status":"ok","backend":"google-sheets","model":settings.openai_model,
             "queue":"per-user","parallel_requests":4,"architecture":"model-first-tools",
             "approved_handoffs":"frozen-text-v1","master_updates":"verified-write-v1",
-            "project_flow":"owner-direct-worker-one-click-v1"}
+            "project_flow":"owner-direct-worker-one-click-v1",
+            "production":"orders-mf-reports-v1" if production is not None else "disabled"}
 
 
 @app.post("/tasks/sync")
@@ -556,7 +578,8 @@ async def task_sync(x_shuher_sync_secret: str | None = Header(default=None)):
         raise HTTPException(403, "Forbidden")
     with request_reads():
         count = await sync_task_notifications()
-    return {"ok": True, "notifications": count}
+        production_result=await sheet(production.refresh_view) if production is not None else None
+    return {"ok": True, "notifications": count, "production":production_result}
 
 
 @app.post("/telegram/webhook")
@@ -595,7 +618,7 @@ async def handle_message(update):
     uid=int(person['id']);chat=chatdata['id']
     fresh=await sheet(store.register,person)
     if fresh and uid not in owners:await notify_owners(uid,person)
-    if not await sheet(permission,uid):
+    if not await sheet(permission,uid) and not await sheet(production_permission,uid):
         await send(chat,f'Потрібен доступ від власника. Твій Telegram ID: {uid}. Власник може налаштувати його у списку користувачів.')
         return
     if workflow_bridge is not None:
@@ -635,7 +658,7 @@ async def handle_message(update):
             await sheet(store.save_dialogue,uid,state)
             text=text or 'Надсилаю PDF. Прочитай документ.'
         elif msg.get('voice'):
-            if not await sheet(permission,uid):raise ValueError('Для голосових потрібен доступ від власника.')
+            if not await sheet(permission,uid) and not await sheet(production_permission,uid):raise ValueError('Для голосових потрібен доступ від власника.')
             text=await transcribe_telegram_voice(msg,bot_call,settings.telegram_bot_token,openai)
         if not text:return
         runtime=AgentTools(sys.modules[__name__],uid,chat,person,state,update.get('update_id',msg.get('message_id',secrets.token_hex(8))))
